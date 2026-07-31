@@ -1,17 +1,40 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Linq;
 using Microsoft.AspNetCore.Mvc;
 
 var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
+builder.Services.AddLogging();
 builder.Services.AddSingleton<AiMigrationEngine>();
 
 var app = builder.Build();
+
+// Startup-time Gemini settings validation
+{
+    var apiKey = app.Configuration["GeminiSettings:ApiKey"];
+    var apiUrl = app.Configuration["GeminiSettings:ApiUrl"];
+    var model = app.Configuration["GeminiSettings:Model"] ?? "(not set)";
+
+    var logger = app.Services.GetRequiredService<ILogger<Program>>();
+    if (string.IsNullOrWhiteSpace(apiKey) || string.IsNullOrWhiteSpace(apiUrl))
+    {
+        logger.LogError("API configuration is invalid. Please set GeminiSettings:ApiKey and GeminiSettings:ApiUrl in configuration. The AI calls will be skipped until corrected.");
+    }
+    else if (apiUrl.Contains("generativelanguage.googleapis.com", StringComparison.OrdinalIgnoreCase) && apiUrl.Contains("/openai/", StringComparison.OrdinalIgnoreCase))
+    {
+        logger.LogError("ApiUrl configuration appears incorrect: it mixes Google Generative Language host with an OpenAI-style path. Run 'dotnet add package' or update appsettings.json with correct endpoint.");
+    }
+    else
+    {
+        logger.LogInformation("API settings appear configured. Model: {model}", model);
+    }
+}
 
 if (app.Environment.IsDevelopment())
 {
@@ -90,6 +113,57 @@ app.MapPost("/api/migration/process-solution", async (
 })
 .DisableAntiforgery();
 
+// Endpoint to process a local repository path in-place (no zip upload)
+app.MapPost("/api/migration/process-repo", async (
+    [FromBody] RepoRequest req,
+    [FromQuery] bool autoRepair,
+    [FromServices] AiMigrationEngine engine) =>
+{
+    if (req == null || string.IsNullOrWhiteSpace(req.RepoPath))
+    {
+        return Results.BadRequest(new { error = "Please provide a valid repository path in the request body." });
+    }
+
+    string repoPath = req.RepoPath.Trim();
+
+    if (!Directory.Exists(repoPath))
+    {
+        return Results.BadRequest(new { error = "Specified repository path does not exist on the server." });
+    }
+
+    try
+    {
+        // 1. Pre-Migration Verification Check
+        var preCheck = await engine.ValidateOriginalProjectAsync(repoPath, autoRepair);
+        if (!preCheck.BuildSucceeded && !autoRepair)
+        {
+            return Results.BadRequest(new
+            {
+                error = "Pre-Migration Check Failed!",
+                details = preCheck.Message,
+                suggestion = "The repository does not build. Enable 'autoRepair' or fix the repository before migration."
+            });
+        }
+
+        // 2. Execute Full AI Migration Pipeline in-place
+        var report = await engine.ExecutePipelineAsync(repoPath);
+        report.PreMigrationMessage = preCheck.Message;
+        report.OriginalBuildSucceeded = preCheck.BuildSucceeded;
+        report.OriginalTestsSucceeded = preCheck.TestsSucceeded;
+
+        // 3. Save Migration Summary Report inside the repo root for traceability
+        string reportJson = JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true });
+        await File.WriteAllTextAsync(Path.Combine(repoPath, "MigrationSummaryReport.json"), reportJson);
+
+        return Results.Ok(report);
+    }
+    catch (Exception ex)
+    {
+        return Results.Problem($"Migration failed: {ex.Message}");
+    }
+})
+.DisableAntiforgery();
+
 // Automatically Launch Browser on Application Startup
 app.Lifetime.ApplicationStarted.Register(() =>
 {
@@ -130,23 +204,88 @@ public class AiMigrationEngine
 {
     private readonly string _apiKey;
     private readonly string _apiUrl;
-   
+    private readonly string _model;
+    private readonly string _fallbackModel;
+    private readonly bool _geminiConfigValid;
+    private readonly string _geminiConfigValidationMessage = string.Empty;
+
     public AiMigrationEngine(IConfiguration configuration)
     {
         _apiKey = configuration["GeminiSettings:ApiKey"]!;
         _apiUrl = configuration["GeminiSettings:ApiUrl"]!;
+        _model = configuration["GeminiSettings:Model"] ?? "gemini-2.5-flash";
+        _fallbackModel = configuration["GeminiSettings:FallbackModel"] ?? string.Empty;
+        // Validate Gemini settings early to avoid repeated 404s at runtime
+        (_geminiConfigValid, _geminiConfigValidationMessage) = ValidateGeminiSettings(_apiKey, _apiUrl, _model);
     }
+
+    private static (bool valid, string message) ValidateGeminiSettings(string? apiKey, string? apiUrl, string? model)
+    {
+        if (string.IsNullOrWhiteSpace(apiKey))
+            return (false, "API key is missing or empty. Set GeminiSettings:ApiKey in appsettings.json or environment variables.");
+
+        if (string.IsNullOrWhiteSpace(apiUrl))
+            return (false, "ApiUrl is missing. Set GeminiSettings:ApiUrl in appsettings.json or environment variables.");
+
+        // Basic model validation (non-empty)
+        if (string.IsNullOrWhiteSpace(model))
+            return (false, "Model is not configured. Set GeminiSettings:Model in configuration.");
+
+        // Detect and validate provider type based on URL
+        bool isGoogleGenerativeLanguage = apiUrl.Contains("generativelanguage.googleapis.com", StringComparison.OrdinalIgnoreCase);
+        bool isOpenAiStyle = apiUrl.Contains("openai.com", StringComparison.OrdinalIgnoreCase) || apiUrl.Contains("api.openai.com", StringComparison.OrdinalIgnoreCase);
+
+        if (isGoogleGenerativeLanguage)
+        {
+            // Validate Google Generative Language format
+            // Correct format: https://generativelanguage.googleapis.com/v1/models/{model}:generateContent
+            if (!apiUrl.Contains(":generateContent", StringComparison.OrdinalIgnoreCase))
+            {
+                return (false, "Google Generative Language ApiUrl format is incorrect. Expected format: https://generativelanguage.googleapis.com/v1/models/{model}:generateContent");
+            }
+            if (apiUrl.Contains("/openai/", StringComparison.OrdinalIgnoreCase))
+            {
+                return (false, "ApiUrl contains '/openai/' path which is not compatible with Google Generative Language API. Use correct format: https://generativelanguage.googleapis.com/v1/models/{model}:generateContent");
+            }
+        }
+        else if (isOpenAiStyle)
+        {
+            // Validate OpenAI format
+            if (!apiUrl.Contains("/chat/completions", StringComparison.OrdinalIgnoreCase))
+            {
+                return (false, "OpenAI-compatible ApiUrl format is incorrect. Expected format: https://api.openai.com/v1/chat/completions");
+            }
+        }
+
+        return (true, string.Empty);
+    }
+
+    // Detect API provider type from URL
+    private static string DetectApiProvider(string apiUrl)
+    {
+        if (apiUrl.Contains("generativelanguage.googleapis.com", StringComparison.OrdinalIgnoreCase))
+            return "GoogleGenerativeLanguage";
+        if (apiUrl.Contains("openai.com", StringComparison.OrdinalIgnoreCase))
+            return "OpenAI";
+        return "Unknown";
+    }
+
     public async Task<PreMigrationCheckResult> ValidateOriginalProjectAsync(string extractPath, bool allowAiPreRepair)
     {
         var result = new PreMigrationCheckResult();
         var tempReport = new MigrationReport();
 
-        bool restoreOk = RunDotnetCommand("restore", extractPath, extractPath, tempReport);
-        bool buildOk = RunDotnetCommand("build --no-restore", extractPath, extractPath, tempReport);
+        // Prefer a solution file, otherwise a project file, otherwise directory
+        string[] slnFiles = Directory.GetFiles(extractPath, "*.sln", SearchOption.AllDirectories);
+        string[] csprojFiles = Directory.GetFiles(extractPath, "*.csproj", SearchOption.AllDirectories);
+        string projectEntry = slnFiles.Length > 0 ? slnFiles[0] : (csprojFiles.Length > 0 ? csprojFiles[0] : extractPath);
+
+        bool restoreOk = RunDotnetCommand("restore", projectEntry, extractPath, tempReport);
+        bool buildOk = RunDotnetCommand("build --no-restore", projectEntry, extractPath, tempReport);
 
         if (buildOk)
         {
-            bool testOk = RunDotnetCommand("test --no-build", extractPath, extractPath, tempReport);
+            bool testOk = RunDotnetCommand("test --no-build", projectEntry, extractPath, tempReport);
             result.BuildSucceeded = true;
             result.TestsSucceeded = testOk;
             result.Message = testOk
@@ -172,15 +311,14 @@ public class AiMigrationEngine
 
         LogProgress(report, "🔍 Detecting solution structure...");
         string[] slnFiles = Directory.GetFiles(targetDirectory, "*.sln", SearchOption.AllDirectories);
-        string slnPath = slnFiles.Length > 0 ? slnFiles[0] : targetDirectory;
-        report.SolutionDetected = slnFiles.Length > 0 ? Path.GetFileName(slnFiles[0]) : "No .sln found (Directory Mode)";
-
         string[] csprojFiles = Directory.GetFiles(targetDirectory, "*.csproj", SearchOption.AllDirectories);
+        string projectEntryPath = slnFiles.Length > 0 ? slnFiles[0] : (csprojFiles.Length > 0 ? csprojFiles[0] : targetDirectory);
+        report.SolutionDetected = slnFiles.Length > 0 ? Path.GetFileName(slnFiles[0]) : "No .sln found (Directory Mode)";
         report.TotalProjectsFound = csprojFiles.Length;
 
         // 1. Upgrade XML Configuration Files (.csproj, .props, .targets) 100% WITH AI
-        LogProgress(report, "⚡ Modernizing project frameworks & package versions (.csproj, .props) via Gemini AI...");
-        var configFiles = Directory.GetFiles(targetDirectory, "*.*", SearchOption.AllDirectories)
+        LogProgress(report, "⚡ Modernizing project frameworks & package versions (.csproj, .props) via AI...");
+        var configFiles = EnumerateRepositoryFiles(targetDirectory)
             .Where(f => f.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) ||
                         f.EndsWith(".props", StringComparison.OrdinalIgnoreCase) ||
                         f.EndsWith(".targets", StringComparison.OrdinalIgnoreCase));
@@ -222,9 +360,8 @@ public class AiMigrationEngine
 
         // 2. Upgrade CI/CD Pipelines (.yml / .yaml)
         LogProgress(report, "📄 Upgrading CI/CD workflows (.yml) to .NET 10 SDK...");
-        var yamlFiles = Directory.GetFiles(targetDirectory, "*.*", SearchOption.AllDirectories)
-            .Where(f => f.EndsWith(".yml", StringComparison.OrdinalIgnoreCase) ||
-                        f.EndsWith(".yaml", StringComparison.OrdinalIgnoreCase));
+        var yamlFiles = EnumerateRepositoryFiles(targetDirectory)
+            .Where(f => f.EndsWith(".yml", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".yaml", StringComparison.OrdinalIgnoreCase));
 
         foreach (var yamlFile in yamlFiles)
         {
@@ -233,11 +370,9 @@ public class AiMigrationEngine
         }
 
         // 3. Refactor C# Code 100% WITH AI
-        LogProgress(report, "🧠 Refactoring C# source files with Gemini AI...");
-        string[] csFiles = Directory.GetFiles(targetDirectory, "*.cs", SearchOption.AllDirectories);
-
-        var tasks = csFiles
-            .Where(file => !file.Contains("\\bin\\") && !file.Contains("\\obj\\"))
+        LogProgress(report, "🧠 Refactoring C# source files with AI...");
+        var tasks = EnumerateRepositoryFiles(targetDirectory)
+            .Where(f => f.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
             .Select(async file =>
             {
                 string fileName = Path.GetFileName(file);
@@ -276,30 +411,36 @@ public class AiMigrationEngine
 
         await Task.WhenAll(tasks);
 
-        // 4. Post-Migration Verification Phase
+        // 4. Final dotnet restore
         LogProgress(report, "⚙️ Executing final 'dotnet restore'...");
-        report.FinalRestoreSucceeded = RunDotnetCommand("restore", slnPath, targetDirectory, report);
+        bool finalRestoreOk = RunDotnetCommand("restore", projectEntryPath, targetDirectory, report);
+        report.FinalRestoreSucceeded = finalRestoreOk;
 
+        // 5. Final dotnet build for .NET 10
         LogProgress(report, "🔨 Executing final 'dotnet build' against .NET 10...");
-        report.FinalBuildSucceeded = RunDotnetCommand("build --no-restore", slnPath, targetDirectory, report);
+        bool finalBuildOk = RunDotnetCommand("build --no-restore", projectEntryPath, targetDirectory, report);
+        report.FinalBuildSucceeded = finalBuildOk;
 
-        LogProgress(report, "🧪 Running post-migration unit tests...");
-        report.FinalTestsSucceeded = RunDotnetCommand("test --no-build", slnPath, targetDirectory, report);
-
-        // 5. Verdict
-        if (report.FinalBuildSucceeded && report.FinalTestsSucceeded && report.FailedFiles.Count == 0)
+        // 6. Final dotnet test (if build succeeded)
+        if (finalBuildOk)
         {
-            report.IsFullyConvertedAndVerified = true;
-            report.ConversionSummary = "🎉 Application is 100% FULLY CONVERTED and VERIFIED on .NET 10! All builds and tests passed.";
+            LogProgress(report, "🧪 Running post-migration unit tests...");
+            bool finalTestOk = RunDotnetCommand("test --no-build", projectEntryPath, targetDirectory, report);
+            report.FinalTestsSucceeded = finalTestOk;
+        }
+
+        report.IsFullyConvertedAndVerified = report.FinalBuildSucceeded && report.FinalTestsSucceeded;
+
+        if (report.IsFullyConvertedAndVerified)
+        {
+            report.ConversionSummary = $"✅ Application built on .NET 10 with {report.FailedFiles.Count} warnings/unprocessed files. (Review summary report).";
         }
         else if (report.FinalBuildSucceeded)
         {
-            report.IsFullyConvertedAndVerified = true;
-            report.ConversionSummary = $"✅ Application built on .NET 10 with {report.FailedFiles.Count} warnings/unprocessed files. (Review summary report).";
+            report.ConversionSummary = $"⚠️ Conversion finished, but tests failed. ({report.FailedFiles.Count} unprocessed file errors).";
         }
         else
         {
-            report.IsFullyConvertedAndVerified = false;
             report.ConversionSummary = $"⚠️ Conversion finished, but build failed with {report.FailedFiles.Count} unprocessed file errors.";
         }
 
@@ -309,7 +450,14 @@ public class AiMigrationEngine
 
     private async Task<(string Content, string? ErrorMessage)> TransformXmlWithAiAsync(string originalXml, string fileName)
     {
+        if (!_geminiConfigValid)
+        {
+            return (originalXml, $"Invalid Gemini configuration: {_geminiConfigValidationMessage}");
+        }
+
         int maxRetries = 3;
+        string modelToUse = _model;
+        string apiProvider = DetectApiProvider(_apiUrl);
 
         for (int attempt = 1; attempt <= maxRetries; attempt++)
         {
@@ -317,7 +465,6 @@ public class AiMigrationEngine
             {
                 using var client = new HttpClient();
                 client.Timeout = TimeSpan.FromMinutes(3);
-                client.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _apiKey);
 
                 string prompt = $"""
                 You are an expert .NET modernizer upgrading project files to .NET 10.
@@ -328,52 +475,139 @@ public class AiMigrationEngine
                 2. Upgrade all version variables in `<PropertyGroup>` (such as `AspNetVersion`, `EntityFramworkCoreVersion`, `SystemExtensionVersion`, `VSCodeGeneratorVersion`) to `10.0.0`.
                 3. Upgrade all `<PackageVersion>` and `<PackageReference>` items to their latest .NET 10 compatible versions.
                 4. REMOVE obsolete ASP.NET packages like `Microsoft.AspNetCore.Mvc` or obsolete framework references.
-                5. Return ONLY valid XML content. Do not include markdown fences (```xml) or explanations.
+                5. Return ONLY valid XML content. Do not include markdown fences (```` ```xml) or explanations.
 
                 Original Content:
                 {originalXml}
                 """;
 
-                var requestBody = new
+                string responseString;
+
+                if (apiProvider == "GoogleGenerativeLanguage")
                 {
-                    model = "gemini-2.5-flash",
-                    messages = new[] { new { role = "user", content = prompt } },
-                    temperature = 0.1
-                };
-
-                string jsonPayload = JsonSerializer.Serialize(requestBody);
-                var content = new StringContent(jsonPayload, Encoding.UTF8, "application/json");
-
-                var response = await client.PostAsync(_apiUrl, content);
-                string responseString = await response.Content.ReadAsStringAsync();
-
-                if (response.IsSuccessStatusCode)
-                {
-                    using var doc = JsonDocument.Parse(responseString);
-                    if (doc.RootElement.TryGetProperty("choices", out var choices) &&
-                        choices.GetArrayLength() > 0 &&
-                        choices[0].TryGetProperty("message", out var message) &&
-                        message.TryGetProperty("content", out var contentProp))
+                    // Google Generative Language API format
+                    var googleRequest = new GoogleGenerativeLanguageRequest
                     {
-                        string aiResult = contentProp.GetString() ?? originalXml;
-                        return (CleanMarkdownCode(aiResult), null);
+                        contents = new List<GoogleContent>
+                        {
+                            new GoogleContent
+                            {
+                                role = "user",
+                                parts = new List<GooglePart>
+                                {
+                                    new GooglePart { text = prompt }
+                                }
+                            }
+                        },
+                        generationConfig = new GoogleGenerationConfig
+                        {
+                            temperature = 0.1f,
+                            maxOutputTokens = 4096
+                        }
+                    };
+
+                    string jsonPayload = JsonSerializer.Serialize(googleRequest);
+                    var content = new StringContent(jsonPayload, Encoding.UTF8, "application/json");
+
+                    // Append API key to URL
+                    string urlWithKey = _apiUrl.Contains("?") ? $"{_apiUrl}&key={_apiKey}" : $"{_apiUrl}?key={_apiKey}";
+                    var response = await client.PostAsync(urlWithKey, content);
+                    responseString = await response.Content.ReadAsStringAsync();
+
+                    if (response.IsSuccessStatusCode)
+                    {
+                        // Use helper method to parse Google response with better error handling
+                        var (aiResult, parseError) = ParseGoogleResponse(responseString);
+                        if (parseError != null)
+                        {
+                            if (attempt == maxRetries)
+                                return (originalXml, parseError);
+                            await Task.Delay(2000);
+                            continue;
+                        }
+
+                        if (aiResult != null)
+                        {
+                            return (CleanMarkdownCode(aiResult), null);
+                        }
+                    }
+                    else
+                    {
+                        // Google API returned an error response (even with non-2xx status)
+                        var (_, apiError) = ParseGoogleResponse(responseString);
+                        if (apiError != null && attempt == maxRetries)
+                            return (originalXml, apiError);
+                    }
+
+                    // Handle HTTP errors
+                    if ((int)response.StatusCode == 429)
+                    {
+                        TimeSpan delay = TimeSpan.FromSeconds(Math.Pow(2, attempt) * 2);
+                        await Task.Delay(delay);
+                        continue;
+                    }
+
+                    if (attempt == maxRetries)
+                    {
+                        return (originalXml, $"API error {(int)response.StatusCode} ({response.ReasonPhrase}): {responseString}");
                     }
                 }
-
-                if (attempt == maxRetries)
+                else
                 {
-                    return (originalXml, $"API error {(int)response.StatusCode} ({response.ReasonPhrase}): {responseString}");
+                    // OpenAI-compatible API format (fallback)
+                    var openaiRequest = new
+                    {
+                        model = modelToUse,
+                        messages = new[] { new { role = "user", content = prompt } },
+                        temperature = 0.1
+                    };
+
+                    string jsonPayload = JsonSerializer.Serialize(openaiRequest);
+                    var content = new StringContent(jsonPayload, Encoding.UTF8, "application/json");
+                    client.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _apiKey);
+
+                    var response = await client.PostAsync(_apiUrl, content);
+                    responseString = await response.Content.ReadAsStringAsync();
+
+                    if (response.IsSuccessStatusCode)
+                    {
+                        using var doc = JsonDocument.Parse(responseString);
+                        if (doc.RootElement.TryGetProperty("choices", out var choices) &&
+                            choices.GetArrayLength() > 0 &&
+                            choices[0].TryGetProperty("message", out var message) &&
+                            message.TryGetProperty("content", out var contentProp))
+                        {
+                            string aiResult = contentProp.GetString() ?? originalXml;
+                            return (CleanMarkdownCode(aiResult), null);
+                        }
+                    }
+
+                    if ((int)response.StatusCode == 429)
+                    {
+                        TimeSpan delay = TimeSpan.FromSeconds(Math.Pow(2, attempt) * 2);
+                        await Task.Delay(delay);
+                        continue;
+                    }
+
+                    if (attempt == maxRetries)
+                    {
+                        return (originalXml, $"API error {(int)response.StatusCode} ({response.ReasonPhrase}): {responseString}");
+                    }
                 }
             }
             catch (Exception ex)
             {
                 if (attempt == maxRetries)
                 {
-                    return (originalXml, $"Exception after {maxRetries} attempt(s): {ex.Message}");
+                    // Provide better error context
+                    string errorContext = $"Exception after {maxRetries} attempt(s): {ex.Message}";
+                    if (ex.InnerException != null)
+                        errorContext += $" | Inner: {ex.InnerException.Message}";
+                    return (originalXml, errorContext);
                 }
             }
 
-            await Task.Delay(2000); // 2-second delay before retry
+            await Task.Delay(2000);
         }
 
         return (originalXml, "Unknown error during AI XML processing.");
@@ -381,7 +615,14 @@ public class AiMigrationEngine
 
     private async Task<(string Content, string? ErrorMessage)> TransformCodeWithAiAsync(string legacyCode, string fileName)
     {
+        if (!_geminiConfigValid)
+        {
+            return (legacyCode, $"Invalid Gemini configuration: {_geminiConfigValidationMessage}");
+        }
+
         int maxRetries = 3;
+        string modelToUse = _model;
+        string apiProvider = DetectApiProvider(_apiUrl);
 
         for (int attempt = 1; attempt <= maxRetries; attempt++)
         {
@@ -389,7 +630,6 @@ public class AiMigrationEngine
             {
                 using var client = new HttpClient();
                 client.Timeout = TimeSpan.FromMinutes(5);
-                client.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _apiKey);
 
                 string prompt = $"""
                 You are an expert enterprise .NET solution modernization engine.
@@ -406,48 +646,127 @@ public class AiMigrationEngine
                    - Maintain all public method contracts, API routes, model structures, and business logic intact.
                 4. Output Format:
                    - Return ONLY executable, valid C# source code.
-                   - DO NOT include markdown code blocks (like ```csharp), explanation text, or comments outside the code.
+                   - DO NOT include markdown code blocks (like ```` ```csharp), explanation text, or comments outside the code.
 
                 Source Code:
                 {legacyCode}
                 """;
 
-                var requestBody = new
+                string responseString;
+
+                if (apiProvider == "GoogleGenerativeLanguage")
                 {
-                    model = "gemini-2.5-flash",
-                    messages = new[] { new { role = "user", content = prompt } },
-                    temperature = 0.1
-                };
-
-                string jsonPayload = JsonSerializer.Serialize(requestBody);
-                var content = new StringContent(jsonPayload, Encoding.UTF8, "application/json");
-
-                var response = await client.PostAsync(_apiUrl, content);
-                string responseString = await response.Content.ReadAsStringAsync();
-
-                if (response.IsSuccessStatusCode)
-                {
-                    using var doc = JsonDocument.Parse(responseString);
-                    if (doc.RootElement.TryGetProperty("choices", out var choices) &&
-                        choices.GetArrayLength() > 0 &&
-                        choices[0].TryGetProperty("message", out var message) &&
-                        message.TryGetProperty("content", out var contentProp))
+                    var googleRequest = new GoogleGenerativeLanguageRequest
                     {
-                        string transformedCode = contentProp.GetString() ?? legacyCode;
-                        return (CleanMarkdownCode(transformedCode), null);
+                        contents = new List<GoogleContent>
+                        {
+                            new GoogleContent
+                            {
+                                role = "user",
+                                parts = new List<GooglePart> { new GooglePart { text = prompt } }
+                            }
+                        },
+                        generationConfig = new GoogleGenerationConfig
+                        {
+                            temperature = 0.1f,
+                            maxOutputTokens = 8192
+                        }
+                    };
+
+                    string jsonPayload = JsonSerializer.Serialize(googleRequest);
+                    var content = new StringContent(jsonPayload, Encoding.UTF8, "application/json");
+                    string urlWithKey = _apiUrl.Contains("?") ? $"{_apiUrl}&key={_apiKey}" : $"{_apiUrl}?key={_apiKey}";
+                    var response = await client.PostAsync(urlWithKey, content);
+                    responseString = await response.Content.ReadAsStringAsync();
+
+                    if (response.IsSuccessStatusCode)
+                    {
+                        // Use helper method to parse Google response with better error handling
+                        var (aiResult, parseError) = ParseGoogleResponse(responseString);
+                        if (parseError != null)
+                        {
+                            if (attempt == maxRetries)
+                                return (legacyCode, parseError);
+                            await Task.Delay(2000);
+                            continue;
+                        }
+
+                        if (aiResult != null)
+                        {
+                            return (CleanMarkdownCode(aiResult), null);
+                        }
+                    }
+                    else
+                    {
+                        // Google API returned an error response (even with non-2xx status)
+                        var (_, apiError) = ParseGoogleResponse(responseString);
+                        if (apiError != null && attempt == maxRetries)
+                            return (legacyCode, apiError);
+                    }
+
+                    if ((int)response.StatusCode == 429)
+                    {
+                        TimeSpan delay = TimeSpan.FromSeconds(Math.Pow(2, attempt) * 2);
+                        await Task.Delay(delay);
+                        continue;
+                    }
+
+                    if (attempt == maxRetries)
+                    {
+                        return (legacyCode, $"API error {(int)response.StatusCode} ({response.ReasonPhrase}): {responseString}");
                     }
                 }
-
-                if (attempt == maxRetries)
+                else
                 {
-                    return (legacyCode, $"API error {(int)response.StatusCode} ({response.ReasonPhrase}): {responseString}");
+                    var openaiRequest = new
+                    {
+                        model = modelToUse,
+                        messages = new[] { new { role = "user", content = prompt } },
+                        temperature = 0.1
+                    };
+
+                    string jsonPayload = JsonSerializer.Serialize(openaiRequest);
+                    var content = new StringContent(jsonPayload, Encoding.UTF8, "application/json");
+                    client.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _apiKey);
+
+                    var response = await client.PostAsync(_apiUrl, content);
+                    responseString = await response.Content.ReadAsStringAsync();
+
+                    if (response.IsSuccessStatusCode)
+                    {
+                        using var doc = JsonDocument.Parse(responseString);
+                        if (doc.RootElement.TryGetProperty("choices", out var choices) &&
+                            choices.GetArrayLength() > 0 &&
+                            choices[0].TryGetProperty("message", out var message) &&
+                            message.TryGetProperty("content", out var contentProp))
+                        {
+                            string transformedCode = contentProp.GetString() ?? legacyCode;
+                            return (CleanMarkdownCode(transformedCode), null);
+                        }
+                    }
+
+                    if ((int)response.StatusCode == 429)
+                    {
+                        TimeSpan delay = TimeSpan.FromSeconds(Math.Pow(2, attempt) * 2);
+                        await Task.Delay(delay);
+                        continue;
+                    }
+
+                    if (attempt == maxRetries)
+                    {
+                        return (legacyCode, $"API error {(int)response.StatusCode} ({response.ReasonPhrase}): {responseString}");
+                    }
                 }
             }
             catch (Exception ex)
             {
                 if (attempt == maxRetries)
                 {
-                    return (legacyCode, $"Exception after {maxRetries} attempt(s): {ex.Message}");
+                    // Provide better error context
+                    string errorContext = $"Exception after {maxRetries} attempt(s): {ex.Message}";
+                    if (ex.InnerException != null)
+                        errorContext += $" | Inner: {ex.InnerException.Message}";
+                    return (legacyCode, errorContext);
                 }
             }
 
@@ -464,7 +783,7 @@ public class AiMigrationEngine
             string content = await File.ReadAllTextAsync(filePath);
             string updatedContent = System.Text.RegularExpressions.Regex.Replace(
                 content,
-                @"dotnet-version:\s*['""]?[0-9]+\.[0-9]+(\.[x0-9]+)?['""]?",
+                @"dotnet-version:\s*['\""‟]?[0-9]+\.[0-9]+(\.[x0-9]+)?['\""‟]?",
                 $"dotnet-version: '{targetSdkVersion}'",
                 System.Text.RegularExpressions.RegexOptions.IgnoreCase
             );
@@ -489,13 +808,20 @@ public class AiMigrationEngine
             var processInfo = new ProcessStartInfo
             {
                 FileName = "dotnet",
-                Arguments = $"{command} \"{targetPath}\" --non-interactive",
                 WorkingDirectory = workingDirectory,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
+
+            // Build argument list safely: command, target path, then any additional flags
+            var parts = command.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            foreach (var p in parts)
+            {
+                processInfo.ArgumentList.Add(p);
+            }
+            if (!string.IsNullOrWhiteSpace(targetPath)) processInfo.ArgumentList.Add(targetPath);
 
             using var process = Process.Start(processInfo);
             if (process == null)
@@ -518,16 +844,14 @@ public class AiMigrationEngine
 
             if (!string.IsNullOrWhiteSpace(output))
             {
-                Console.WriteLine($"\n--- [dotnet {command} output] ---");
-                Console.WriteLine(output);
-                LogProgress(report, $"[CLI Output]:\n{output.Trim()}");
+                var firstLine = output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? string.Empty;
+                LogProgress(report, $"[CLI Output]: {firstLine.Trim()}");
             }
 
             if (!string.IsNullOrWhiteSpace(error))
             {
-                Console.WriteLine($"\n--- [dotnet {command} error] ---");
-                Console.WriteLine(error);
-                LogProgress(report, $"[CLI Error]:\n{error.Trim()}");
+                var firstLine = error.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? string.Empty;
+                LogProgress(report, $"[CLI Error]: {firstLine.Trim()}");
             }
 
             bool success = process.ExitCode == 0;
@@ -562,7 +886,100 @@ public class AiMigrationEngine
         if (code.EndsWith("```")) code = code[..^3];
         return code.Trim();
     }
+
+    // Parse Google Generative Language API response with better error handling
+    private (string? text, string? error) ParseGoogleResponse(string responseJson)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(responseJson);
+            var root = doc.RootElement;
+
+            // Check for API error response
+            if (root.TryGetProperty("error", out var errorObj))
+            {
+                if (errorObj.TryGetProperty("message", out var errorMsg))
+                {
+                    return (null, $"Google API Error: {errorMsg.GetString()}");
+                }
+                return (null, "Google API returned an error");
+            }
+
+            // Parse success response
+            if (root.TryGetProperty("candidates", out var candidates) &&
+                candidates.GetArrayLength() > 0 &&
+                candidates[0].TryGetProperty("content", out var contentObj) &&
+                contentObj.TryGetProperty("parts", out var parts) &&
+                parts.GetArrayLength() > 0 &&
+                parts[0].TryGetProperty("text", out var textProp))
+            {
+                return (textProp.GetString(), null);
+            }
+
+            return (null, "Google API response structure unexpected (no candidates/content/parts)");
+        }
+        catch (JsonException jex)
+        {
+            return (null, $"Failed to parse Google API response: {jex.Message}");
+        }
+    }
+
+    // Enumerate files while skipping generated and irrelevant folders/files
+    private static IEnumerable<string> EnumerateRepositoryFiles(string root)
+    {
+        var ignoreFolders = new[] { "\\bin\\", "\\obj\\", "\\.vs\\", "\\packages\\", "\\node_modules\\", "\\.git\\" };
+        var ignoreFilePatterns = new[] {
+            ".nuget.g.props",
+            ".nuget.g.targets",
+            ".AssemblyInfo.cs",
+            ".cache",
+            ".dll",
+            ".exe",
+            ".pdb"
+        };
+
+        var pending = new Stack<string>();
+        pending.Push(root);
+
+        while (pending.Count > 0)
+        {
+            var dir = pending.Pop();
+            string[] subDirs;
+            try
+            {
+                subDirs = Directory.GetDirectories(dir);
+            }
+            catch
+            {
+                continue;
+            }
+
+            foreach (var sd in subDirs)
+            {
+                if (ignoreFolders.Any(f => sd.IndexOf(f, StringComparison.OrdinalIgnoreCase) >= 0)) continue;
+                pending.Push(sd);
+            }
+
+            string[] files;
+            try
+            {
+                files = Directory.GetFiles(dir);
+            }
+            catch
+            {
+                continue;
+            }
+
+            foreach (var f in files)
+            {
+                if (ignoreFilePatterns.Any(p => f.EndsWith(p, StringComparison.OrdinalIgnoreCase))) continue;
+                yield return f;
+            }
+        }
+    }
 }
+
+public record RepoRequest(string RepoPath);
 
 public class PreMigrationCheckResult
 {
@@ -600,5 +1017,46 @@ public class FileFailureDetail
     public string FailureReason { get; set; } = string.Empty;
     public string ActionRequired { get; set; } = string.Empty;
 }
+
+#region Google Generative Language API Models
+
+// Google Generative Language API Request/Response structures
+// Based on: https://ai.google.dev/api/rest/v1beta/models/generateContent
+
+public class GoogleGenerativeLanguageRequest
+{
+    public List<GoogleContent> contents { get; set; } = new();
+    public GoogleGenerationConfig? generationConfig { get; set; }
+}
+
+public class GoogleContent
+{
+    public string role { get; set; } = "user";
+    public List<GooglePart> parts { get; set; } = new();
+}
+
+public class GooglePart
+{
+    public string text { get; set; } = string.Empty;
+}
+
+public class GoogleGenerationConfig
+{
+    public float temperature { get; set; } = 0.1f;
+    public int? maxOutputTokens { get; set; }
+}
+
+public class GoogleGenerativeLanguageResponse
+{
+    public List<GoogleCandidate> candidates { get; set; } = new();
+}
+
+public class GoogleCandidate
+{
+    public GoogleContent? content { get; set; }
+    public string finishReason { get; set; } = string.Empty;
+}
+
+#endregion
 
 #endregion

@@ -100,18 +100,31 @@
         <p style="color: #94a3b8; font-size: 0.9rem;">Modernize legacy solution archives (.sln) directly to .NET 10</p>
 
         <div class="option-box">
-            <label style="cursor: pointer;">
+            <!-- Zip upload option commented out for now; POC uses local repository path only -->
+            <!--
+            <div style="margin-bottom:0.5rem;">
+                <label style="margin-right:1rem"><input type="radio" name="mode" id="modeZip" value="zip"> Upload .zip</label>
+                <label><input type="radio" name="mode" id="modeRepo" value="repo" checked> Local Repo Path</label>
+            </div>
+            -->
+
+            <label style="cursor: pointer; display:block; margin-bottom:0.5rem;">
                 <input type="checkbox" id="autoRepairChk" checked>
-                <strong>Auto-Repair:</strong> If uploaded solution fails pre-build check, attempt AI repairs first
+                <strong>Auto-Repair:</strong> If solution fails pre-build check, attempt AI repairs first
             </label>
+
+            <input type="text" id="repoPathInput" placeholder="C:\\path\\to\\local\\repo" style="width:100%; padding:0.5rem; border-radius:6px; border:1px solid #334155; display:block; margin-bottom:0.75rem; background:#0f172a; color:#f8fafc;">
         </div>
 
+        <!-- Zip upload UI commented out; using repo path only -->
+        <!--
         <div class="drop-zone" id="dropZone">
             <p id="dropText">📁 Drag & Drop solution <strong>.zip</strong> here<br>or <strong>Click to Browse</strong></p>
             <input type="file" id="fileInput" accept=".zip" style="display: none;">
         </div>
+        -->
 
-        <button class="btn" id="uploadBtn" disabled>Start AI Migration</button>
+        <button class="btn" id="uploadBtn">Start AI Migration</button>
 
         <div class="terminal" id="terminalLog">
             <div>> Engine initialized. Waiting for solution upload...</div>
@@ -119,13 +132,10 @@
     </div>
 
     <script>
-        const dropZone = document.getElementById('dropZone');
-        const fileInput = document.getElementById('fileInput');
         const uploadBtn = document.getElementById('uploadBtn');
-        const dropText = document.getElementById('dropText');
         const terminalLog = document.getElementById('terminalLog');
         const autoRepairChk = document.getElementById('autoRepairChk');
-        let selectedFile = null;
+        const repoPathInput = document.getElementById('repoPathInput');
 
         function log(msg) {
             const time = new Date().toLocaleTimeString();
@@ -133,65 +143,41 @@
             terminalLog.scrollTop = terminalLog.scrollHeight;
         }
 
-        dropZone.addEventListener('click', () => fileInput.click());
-
-        fileInput.addEventListener('change', (e) => {
-            if (e.target.files.length) handleFile(e.target.files[0]);
-        });
-
-        dropZone.addEventListener('dragover', (e) => { e.preventDefault(); });
-        dropZone.addEventListener('drop', (e) => {
-            e.preventDefault();
-            if (e.dataTransfer.files.length) handleFile(e.dataTransfer.files[0]);
-        });
-
-        function handleFile(file) {
-            if (!file.name.endsWith('.zip')) {
-                alert('Please upload a valid .zip file containing your solution!');
-                return;
-            }
-            selectedFile = file;
-            dropText.innerHTML = `✅ Ready: <strong>${file.name}</strong>`;
-            uploadBtn.disabled = false;
-            log(`Selected archive: '${file.name}'`);
-        }
-
         uploadBtn.addEventListener('click', async () => {
-            if (!selectedFile) return;
-
             uploadBtn.disabled = true;
-            log("🚀 Starting migration pipeline... Uploading package...");
-
-            const formData = new FormData();
-            formData.append('zipFile', selectedFile);
-
             const autoRepair = autoRepairChk.checked;
 
-            try {
-                log("⚡ Running Pre-Migration verification check on original files...");
+            const repoPath = repoPathInput.value?.trim();
+            if (!repoPath) {
+                log('❌ Please enter a local repository path.');
+                uploadBtn.disabled = false;
+                return;
+            }
 
-                const response = await fetch(`/api/migration/process-solution?autoRepair=${autoRepair}`, {
+            try {
+                log(`🚀 Starting in-place migration on repository: ${repoPath}`);
+                const response = await fetch(`/api/migration/process-repo?autoRepair=${autoRepair}`, {
                     method: 'POST',
-                    body: formData
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ repoPath })
                 });
 
                 if (!response.ok) {
-                    const errData = await response.json();
-                    throw new Error(errData.details || errData.error || 'Migration failed on server.');
+                    let errText = 'Migration failed on server.';
+                    try { const errData = await response.json(); errText = errData.details || errData.error || errText; } catch { }
+                    throw new Error(errText);
                 }
 
-                log("🧠 Gemini AI refactoring C# code, projects, and CI/CD pipelines...");
-
-                const blob = await response.blob();
-                const downloadUrl = window.URL.createObjectURL(blob);
-                const a = document.createElement('a');
-                a.href = downloadUrl;
-                a.download = `Migrated_${selectedFile.name}`;
-                document.body.appendChild(a);
-                a.click();
-                a.remove();
-
-                log("🎉 Migration Complete! Modernized solution downloaded automatically.");
+                    const report = await response.json();
+                    log('🎉 Migration Complete! Report saved to repository root (MigrationSummaryReport.json)');
+                    // Show concise status only
+                    try {
+                        const summary = report.conversionSummary || report.ConversionSummary || 'No summary available';
+                        const ok = report.isFullyConvertedAndVerified || report.IsFullyConvertedAndVerified ? 'Success' : 'Incomplete';
+                        log(`Status: ${ok} — ${summary}`);
+                    } catch {
+                        log('Status: Completed (see MigrationSummaryReport.json in repo root)');
+                    }
             } catch (err) {
                 log(`❌ Error: ${err.message}`);
             } finally {
